@@ -27,12 +27,18 @@ FIFO_PATH = os.environ.get("CONTROL_FIFO", "/shared/control.fifo")
 STATUS_PATH = os.environ.get("STATUS_FILE", "/shared/status.json")
 DEFAULT_TIMEOUT = float(os.environ.get("PROBE_TIMEOUT", "8.0"))
 DEFAULT_RETRY_INTERVAL = float(os.environ.get("PROBE_RETRY_INTERVAL", "0.5"))
+# 接收进程空闲心跳（status.json mtime 每 0.5s 刷新）超过该年龄即判过期；
+# 配合页面 0.5s 状态轮询，强停后最坏约 2s 内页面标过期（要求 3s）。
+STATUS_STALE_MS = float(os.environ.get("STATUS_STALE_MS", "1500"))
 
 app = Flask(__name__)
 _lock = threading.RLock()
+_status_lock = threading.Lock()
 _devices: dict[str, dict] = {}          # device_id -> 连接信息
 _probes: list[dict] = []                # 最近的探针结果（新的在前）
 _seq = 0
+# 最近一份能完整解析的接收状态：文件偶发半包/强停瞬间损坏时仍可展示最后完整状态
+_last_good_status: dict | None = None
 
 
 def next_seq() -> int:
@@ -75,30 +81,86 @@ def _open_connection(device_id: str, timeout: float = 3.0) -> socket.socket:
 # 控制 FIFO
 # ---------------------------------------------------------------------------
 def send_control(action: str) -> dict:
-    """向接收进程发一条控制指令（FIFO 只在写入瞬间占用一个 fd）。"""
+    """向接收进程发一条控制指令（FIFO 只在写入瞬间占用一个 fd）。
+
+    接收进程对「真正改变状态」的指令会在一个节拍内整份发布新 status.json
+    （status_writes +1）。这里等到写入计数推进再返回，使页面拿到的就是
+    变化后 1s 内的最新状态；无状态变化的指令（或接收端打开失败）等一个
+    短结算窗口后返回当前状态。
+    """
     payload = json.dumps({"action": action, "ts": int(time.time() * 1000)}) + "\n"
     if not os.path.exists(FIFO_PATH):
         os.makedirs(os.path.dirname(FIFO_PATH), exist_ok=True)
         os.mkfifo(FIFO_PATH)
+    before_writes = None
+    try:
+        before_writes = read_status().get("status_writes")
+    except Exception:
+        before_writes = None
     # O_NONBLOCK 打开：若接收进程没在读端会立刻 ENXIO，直接报错给页面
     fd = os.open(FIFO_PATH, os.O_WRONLY | os.O_NONBLOCK)
     try:
         os.write(fd, payload.encode())
     finally:
         os.close(fd)
-    # 给接收进程一点处理时间，再读最新状态
-    time.sleep(0.15)
-    return read_status()
+    deadline = time.time() + 1.0
+    latest = read_status()
+    while time.time() < deadline:
+        writes = latest.get("status_writes") if isinstance(latest, dict) else None
+        if before_writes is not None and isinstance(writes, int) and writes > before_writes:
+            break
+        time.sleep(0.03)
+        latest = read_status()
+    return latest
+
+
+def _status_file_clock() -> tuple[int | None, int | None]:
+    """返回 (status.json mtime 的 epoch 毫秒, 距现在的年龄毫秒)。"""
+    try:
+        mtime_ms = int(os.stat(STATUS_PATH).st_mtime * 1000)
+    except OSError:
+        return None, None
+    return mtime_ms, max(0, int(time.time() * 1000) - mtime_ms)
 
 
 def read_status() -> dict:
-    # 接收进程用常驻 fd 原地重写状态文件，极端情况下可能读到半包，重试一次
-    for _ in range(2):
+    """读取接收进程发布的整份状态，并基于 mtime 心跳标注在线/过期。
+
+    新写盘纪律下 status.json 只在实际状态变化时重写，空闲时内容与
+    status_writes 都不变；接收进程存活的证据是主循环每 0.5s 刷新的 mtime。
+    读者可能在重写瞬间读到半包：重试若干次；仍失败则回退到本进程缓存的
+    最近一份完整状态并标记 stale，保证强停后最后完整状态仍可查看。
+    """
+    global _last_good_status
+    st = None
+    for _ in range(4):
         try:
-            with open(STATUS_PATH) as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError):
-            time.sleep(0.05)
+            with open(STATUS_PATH, "rb") as f:
+                st = json.loads(f.read().decode("utf-8"))
+            break
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            time.sleep(0.02)
+
+    mtime_ms, age_ms = _status_file_clock()
+
+    if isinstance(st, dict):
+        st["status_mtime_ms"] = mtime_ms
+        st["heartbeat_age_ms"] = age_ms
+        st["stale"] = age_ms is not None and age_ms > STATUS_STALE_MS
+        st["served_from_cache"] = False
+        with _status_lock:
+            _last_good_status = dict(st)
+        return st
+
+    # 文件暂时不可读（重写瞬间/强停恰好打断写）：用最近一份完整状态兜底
+    with _status_lock:
+        cached = dict(_last_good_status) if _last_good_status is not None else None
+    if cached is not None:
+        cached["status_mtime_ms"] = mtime_ms
+        cached["heartbeat_age_ms"] = age_ms
+        cached["stale"] = True
+        cached["served_from_cache"] = True
+        return cached
     return {"available": False}
 
 

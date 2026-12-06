@@ -19,7 +19,16 @@
     - 因此可预测的 EMFILE 根本不会被发起；只有“spare 检查与 accept 之间
       名额被抢占”的罕见竞态才真正返回 EMFILE，计入 accept_failures 并退避。
 * 控制面走 named pipe（shared/control.fifo），不占用常驻 TCP fd；
-* 状态文件用启动时预开的常驻 fd 原地重写，fd 耗尽期间页面仍能读到最新计数。
+* 状态面采用「事件驱动整份发布 + mtime 轻量心跳」：
+  - 启动即发布首份完整 status.json（status_writes=1）；
+  - 此后只有设备接入/退出、诊断文件开关、busy/accept 计数、reserve 翻转等
+    实际状态变化时才用启动时预开的常驻 fd 整份重写一次（同拍多变化合并），
+    变化到落盘通常在一个 select 节拍内（<0.2s，上限保证 1s），fd 满额也照常；
+  - 空闲主循环每 0.5s 只对 status.json 做一次 utime 心跳（刷新 mtime，
+    不重写 JSON、不新开 fd、不增加写入计数）；网页据此判定在线/过期，
+    强停（SIGKILL）后 mtime 停止前进，网页 3s 内即可把最后一份完整状态标过期；
+  - 状态里带 boot_id/started_at_ms/status_writes，供网页推算运行时长、
+    显示真实整份写入次数，并供 compose healthcheck 确认「新进程首份完整状态已发布」。
 """
 
 from __future__ import annotations
@@ -33,6 +42,7 @@ import signal
 import socket
 import sys
 import time
+import uuid
 
 # ---------------------------------------------------------------------------
 # 配置（环境变量覆盖，docker-compose 里也在此处集中定义）
@@ -56,7 +66,10 @@ RESERVE_REOPEN_INTERVAL = 0.2
 # 否则“补 reserve 占掉唯一空位 -> 下一连接必 EMFILE -> 关 reserve -> 再补”
 # 会形成无限乒乓，把 accept_failures 刷爆。
 RESERVE_HEADROOM = 2
-SELECT_TICK = 0.2            # 空闲时 select 超时，也是状态刷新节拍
+SELECT_TICK = 0.2            # 空闲时 select 超时
+# 空闲心跳节拍：只刷新 status.json 的 mtime（utimensat），不是整份 JSON 重写。
+# 网页侧 STATUS_STALE_MS（默认 1500ms）据此判过期；3 倍节拍余量，强停后 3s 内必标过期。
+HEARTBEAT_INTERVAL = float(os.environ.get("HEARTBEAT_INTERVAL", "0.5"))
 
 
 def log(msg: str) -> None:
@@ -114,7 +127,17 @@ class Receiver:
         # 满额期高频失败的日志节流（只在状态翻转时打一条）
         self._reserve_err_logged = False
         self._status_err_logged = False
+        self._hb_err_logged = False
         self.stop = False
+        # ---- 状态面写盘纪律：整份 JSON 仅在实际状态变化时重写 ----
+        self.boot_id = uuid.uuid4().hex          # 进程代次：重启即变，网页/healthcheck 据此识别新进程
+        self.started_at_ms = now_ms()
+        self.status_writes = 0                   # 本进程实际成功整份写入 status.json 的次数
+        self.last_write_reason: str | None = None
+        self.last_published_ms = 0
+        self.status_dirty = True                 # 启动后必须发布首份完整状态
+        self.dirty_reason = "startup"
+        self.last_hb_touch = 0.0
 
     # ----- fd 核算 ---------------------------------------------------------
     def open_fds(self) -> int:
@@ -149,6 +172,7 @@ class Receiver:
             self.reserve_fd = os.open("/dev/null", os.O_RDONLY)
             self._reserve_err_logged = False
             log(f"reserve fd 已补回 (fd={self.reserve_fd})，当前 fd={self.open_fds()}/{self.fd_limit}")
+            self.mark_dirty("reserve_reopened")
         except OSError:
             # 满额期间每个 select 周期都会尝试重开，只在首次失败时打日志
             if not self._reserve_err_logged:
@@ -165,9 +189,12 @@ class Receiver:
         self.emu_file_counter += 1
         n = self.emu_file_counter
         path = os.path.join(SHARED_DIR, "diag", f"diag-{n}.log")
+        # 全新共享卷（如 Docker 命名卷首次挂载）下 diag/ 目录可能不存在，先建目录
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         f = open(path, "a", buffering=1)  # 行缓冲，真实持有一个 fd
         self.diag_files.append(f)
         log(f"诊断文件已打开: {path} (fd={f.fileno()})，当前 fd={self.open_fds()}/{self.fd_limit}")
+        self.mark_dirty("diag_open")
         return {"ok": True, "path": path, "diag_open": len(self.diag_files)}
 
     def close_diag(self) -> dict:
@@ -177,6 +204,7 @@ class Receiver:
         path = f.name
         f.close()
         log(f"诊断文件已关闭: {path}，当前 fd={self.open_fds()}/{self.fd_limit}")
+        self.mark_dirty("diag_close")
         return {"ok": True, "path": path, "diag_open": len(self.diag_files)}
 
     # ----- 状态落盘（供网页轮询读取） --------------------------------------
@@ -184,6 +212,8 @@ class Receiver:
         return {
             "ts": now_ms(),
             "pid": os.getpid(),
+            "boot_id": self.boot_id,
+            "started_at_ms": self.started_at_ms,
             "fd_limit": self.fd_limit,
             "open_fds": self.open_fds(),
             "spare_slots": self.spare_slots(),
@@ -194,27 +224,82 @@ class Receiver:
             "busy_sent": self.busy_sent,
             "backoff_remaining_ms": max(0, int((self.backoff_until - time.time()) * 1000)),
             "uptime_s": int(time.time() - self.started_at),
+            # 写盘纪律相关：status_writes 是本进程真正整份落盘的次数；
+            # published_at_ms/last_write_reason 描述最后一次整份发布。
+            "status_writes": self.status_writes,
+            "last_write_reason": self.last_write_reason,
+            "published_at_ms": self.last_published_ms,
         }
+
+    def mark_dirty(self, reason: str) -> None:
+        """登记一次实际状态变化；主循环下一拍把整份 status.json 落盘。
+
+        同一拍（一次 select 唤醒后的事件处理 + accept 排空）内的多次变化
+        合并为一次写入，因此 status_writes 统计的是「实际整份写入次数」。
+        """
+        self.status_dirty = True
+        self.dirty_reason = reason
 
     def open_status_file(self) -> None:
         """状态文件在启动时预开并常驻，fd 耗尽期间仍可 ftruncate+rewrite 刷新。"""
         os.makedirs(os.path.dirname(STATUS_PATH), exist_ok=True)
         self.status_fd = os.open(STATUS_PATH, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
 
-    def write_status(self) -> None:
-        # 先在没有任何临时 fd 的情况下取快照，避免状态文件自身被计入 open_fds
-        snapshot = self.stats()
-        payload = json.dumps(snapshot, ensure_ascii=False).encode()
+    def write_status(self, reason: str | None = None) -> bool:
+        """通过常驻 fd 把整份状态 JSON 重写一次；仅在 mark_dirty 后/启动首份调用。
+
+        成功后 status_writes 才 +1（页面与自测看到的就是这个真实写入次数）。
+        先在偏移 0 写新内容、再 ftruncate 到新长度，避免「先截断」造成的空文件窗口；
+        全程不 open 任何新 fd，所以 24/24 满额时照样可写。
+        """
         if self.status_fd is None:
-            return
+            return False
+        reason = reason or self.dirty_reason or "unknown"
+        snapshot = self.stats()
+        pub_ms = now_ms()
+        snapshot.update({
+            "ts": pub_ms,
+            "published_at_ms": pub_ms,
+            "status_writes": self.status_writes + 1,
+            "last_write_reason": reason,
+        })
+        payload = json.dumps(snapshot, ensure_ascii=False).encode()
         try:
-            os.ftruncate(self.status_fd, 0)
             os.lseek(self.status_fd, 0, os.SEEK_SET)
-            os.write(self.status_fd, payload)
+            view = memoryview(payload)
+            while len(view):
+                written = os.write(self.status_fd, view)
+                view = view[written:]
+            os.ftruncate(self.status_fd, len(payload))
         except OSError as e:
+            # 保留 dirty，下一拍重试；常驻 fd 正常情况下不会走到这里
             if not self._status_err_logged:
                 self._status_err_logged = True
-                log(f"状态写入失败: {e}")
+                log(f"状态写入失败（将在下一拍重试）: {e}")
+            return False
+        self.status_writes += 1
+        self.last_write_reason = reason
+        self.last_published_ms = pub_ms
+        self.status_dirty = False
+        self.dirty_reason = None
+        self._status_err_logged = False
+        log(f"状态整份写入 #{self.status_writes} reason={reason} "
+            f"bytes={len(payload)} fds={self.open_fds()}/{self.fd_limit}")
+        return True
+
+    def touch_heartbeat(self) -> None:
+        """空闲心跳：仅刷新 status.json 的 mtime（utimensat）。
+
+        不重写 JSON 内容、不增加 status_writes、不占用新 fd；
+        网页 /api/status 与 compose healthcheck 用 mtime 年龄判断进程存活。
+        """
+        try:
+            os.utime(STATUS_PATH, None)
+            self._hb_err_logged = False
+        except OSError as e:
+            if not self._hb_err_logged:
+                self._hb_err_logged = True
+                log(f"状态心跳 mtime 刷新失败: {e}")
 
     # ----- 控制 FIFO -------------------------------------------------------
     def open_fifo(self) -> None:
@@ -272,7 +357,8 @@ class Receiver:
             self.stop = True
         else:
             log(f"未知控制指令: {action}")
-        self.write_status()
+        # 不在此直接写状态：成功的状态变化已由各动作内部 mark_dirty，
+        # 主循环统一在本轮事件处理后合并落盘（变化后一个节拍内发布）。
 
     # ----- accept 与 EMFILE 处理 -------------------------------------------
     def send_frame(self, conn: socket.socket, obj: dict) -> None:
@@ -289,6 +375,7 @@ class Receiver:
                 "stats": self.stats(),
             })
             self.busy_sent += 1
+            self.mark_dirty("busy_reject")
         except OSError as e:
             log(f"busy 回报发送失败 {addr}: {e}")
         finally:
@@ -305,6 +392,7 @@ class Receiver:
         self.clients[fd] = client
         self.selector.register(fd, selectors.EVENT_READ, ("client", client))
         log(f"设备接入 #{idx} fd={fd} from {addr}，当前 fd={self.open_fds()}/{self.fd_limit}")
+        self.mark_dirty("device_connect")
 
     def accept_one(self) -> bool:
         """排空 accept 队列一个连接。返回 False 表示本轮无需/无法再取。
@@ -345,6 +433,7 @@ class Receiver:
             self.reserve_fd = None
             self.pending_reject = True
             self.reserve_reopen_at = time.time() + RESERVE_REOPEN_INTERVAL
+            self.mark_dirty("reserve_closed")
             log("fd 已满：临时关闭 reserve 腾位，给排队连接发 busy 回报")
             return self.accept_one()
 
@@ -369,6 +458,7 @@ class Receiver:
                 BUSY_BACKOFF_MAX, BUSY_BACKOFF_MIN * (2 ** min(self.accept_failures, 4))
             )
             self.accept_cooldown_until = time.time() + BUSY_BACKOFF_MAX
+            self.mark_dirty("accept_failure")
             log(f"accept 失败 #{self.accept_failures}: errno={e.errno} ({e.strerror})，"
                 f"进入退避 {int((self.backoff_until - time.time()) * 1000)}ms")
         else:
@@ -438,6 +528,8 @@ class Receiver:
         except OSError:
             pass
         self.clients.pop(fd, None)
+        # 设备退出是要求触发整份状态发布的实际变化之一（关闭清理阶段调用时无主循环，忽略）
+        self.mark_dirty("device_disconnect")
 
     # ----- 主循环 ----------------------------------------------------------
     def run(self) -> None:
@@ -465,9 +557,11 @@ class Receiver:
                 log(f"预开诊断文件失败（fd 预算不足？）: {e}")
                 break
 
-        self.write_status()
+        # 首份完整状态：启动即发布（快照已含初始诊断文件等现场），status_writes=1。
+        # 之后整份 JSON 只在 mark_dirty 的实际状态变化时重写。
+        self.write_status("startup")
+        self.last_hb_touch = time.time()
         log(f"启动完成: {json.dumps(self.stats(), ensure_ascii=False)}")
-        last_status_flush = time.time()
 
         while not self.stop:
             # reserve 被用掉后，在有空位时补回
@@ -499,10 +593,18 @@ class Receiver:
             # 每轮统一排空 accept 队列（内部尊重 backoff，pending_reject 优先）
             self.drain_accept_queue()
 
-            # 周期刷新状态（页面 1s 轮询，0.3s 落盘足够及时）
-            if time.time() - last_status_flush > 0.3:
+            # 事件驱动整份发布：本轮有实际状态变化才写；同拍多个变化合并为一次写入。
+            # 事件（FIFO/listen/client EOF）都会让 select 立即唤醒，故变化后通常
+            # 一个节拍内（<0.2s）落盘，远小于 1s 要求；写盘走常驻 fd，满额也成功。
+            if self.status_dirty:
                 self.write_status()
-                last_status_flush = time.time()
+
+            # 空闲心跳：只推进 status.json 的 mtime，不重写 JSON、不增加写入计数。
+            # 强停后该 mtime 停止前进，网页/healthcheck 据此在 3s 内判过期/不健康。
+            now_hb = time.time()
+            if now_hb - self.last_hb_touch >= HEARTBEAT_INTERVAL:
+                self.touch_heartbeat()
+                self.last_hb_touch = now_hb
 
         self._shutdown()
 

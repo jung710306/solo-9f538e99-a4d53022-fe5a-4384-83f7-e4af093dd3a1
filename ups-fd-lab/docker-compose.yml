@@ -13,6 +13,10 @@ services:
       CONTROL_FIFO: "/shared/control.fifo"
       STATUS_FILE: "/shared/status.json"
       SHARED_DIR: "/shared"
+      # 空闲心跳节拍（只刷 status.json mtime，不整份重写 JSON）
+      HEARTBEAT_INTERVAL: "0.5"
+      # healthcheck 允许的心跳年龄上限
+      HEALTH_FRESH_S: "3"
     volumes:
       - shared:/shared
     ulimits:
@@ -20,10 +24,15 @@ services:
         soft: 64
         hard: 64
     healthcheck:
-      test: ["CMD", "python", "-c", "import json,sys; json.load(open('/shared/status.json')); sys.exit(0)"]
-      interval: 3s
-      timeout: 2s
-      retries: 10
+      # 必须同时满足：status.json 是带 boot_id/status_writes 的完整 JSON、
+      # mtime 心跳新鲜、状态里的 receiver pid 仍存活。
+      # 强停后卷上残留的旧状态（旧 boot_id、mtime 停更、pid 消失）不会判就绪；
+      # 沿用原卷重启时，要等新进程发布首份完整状态后本检查才通过。
+      test: ["CMD", "python", "-m", "receiver.healthcheck"]
+      interval: 1s
+      timeout: 1s
+      retries: 5
+      start_period: 3s
 
   web:
     image: ups-fd-lab:latest
@@ -36,6 +45,8 @@ services:
       WEB_PORT: "8000"
       PROBE_TIMEOUT: "8.0"
       PROBE_RETRY_INTERVAL: "0.5"
+      # 超过该毫秒数没有 status.json mtime 心跳，页面把最后完整状态标为过期
+      STATUS_STALE_MS: "1500"
     ports:
       - "8000:8000"
     volumes:

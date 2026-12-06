@@ -35,9 +35,16 @@
   .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; font-size: 13px; }
   .kv b { color: #57606a; font-weight: 600; }
   .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
-  .pill.connected, .pill.ok { background: #dafbe1; color: var(--ok); }
+  .pill.connected, .pill.ok, .pill.live { background: #dafbe1; color: var(--ok); }
   .pill.busy, .pill.warn { background: #fff8c5; color: var(--warn); }
-  .pill.timeout, .pill.error { background: #ffebe9; color: var(--err); }
+  .pill.timeout, .pill.error, .pill.stale { background: #ffebe9; color: var(--err); }
+  .pill.unknown { background: #eaeef2; color: #57606a; }
+  .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+              background: var(--ok); margin-right: 4px; animation: pulse-dot 1.2s infinite; }
+  @keyframes pulse-dot { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
+  .stale-banner { background: #ffebe9; border: 1px solid #ffb3bb; color: var(--err);
+                  border-radius: 6px; padding: 8px 10px; font-size: 12.5px; margin: 0 0 10px; }
+  .card.stale-card { border-color: #ffb3bb; box-shadow: inset 0 0 0 1px #ffb3bb; }
   .muted { color: #6e7781; font-size: 12px; }
   .log { max-height: 240px; overflow: auto; font-family: ui-monospace, monospace; font-size: 12px;
          background: #0d1117; color: #c9d1d9; border-radius: 6px; padding: 10px; }
@@ -54,15 +61,18 @@
 </header>
 
 <main>
-  <section class="card">
-    <h2>接收进程实时状态</h2>
+  <section class="card" id="status-card">
+    <h2>接收进程实时状态
+      <span id="st-live-pill" class="pill unknown" style="float:right">检测中</span>
+    </h2>
+    <div id="st-stale-banner" class="stale-banner" hidden></div>
     <div class="gauge">
       <span id="fd-text" class="muted">fd -/-</span>
       <div class="bar"><div id="fd-bar" style="width:0%"></div></div>
       <span id="spare-text" class="muted"></span>
     </div>
     <div class="kv">
-      <b>PID</b><span id="st-pid">-</span>
+      <b>PID / 进程代次</b><span><span id="st-pid">-</span> · <span id="st-boot" class="muted">-</span></span>
       <b>RLIMIT_NOFILE</b><span id="st-limit">-</span>
       <b>已连接设备</b><span id="st-devices">-</span>
       <b>诊断文件句柄</b><span id="st-diag">-</span>
@@ -71,7 +81,16 @@
       <b>busy 回报次数</b><span id="st-busy">-</span>
       <b>accept 退避剩余</b><span id="st-backoff">-</span>
       <b>进程已运行</b><span id="st-uptime">-</span>
+      <b>整份状态实际写入</b><span><b id="st-writes" style="color:var(--blue)">-</b> 次
+        · <span id="st-write-reason" class="muted">-</span></span>
+      <b>最后完整状态时刻</b><span id="st-published" class="muted">-</span>
+      <b>心跳年龄（mtime）</b><span id="st-hb-age" class="muted">-</span>
     </div>
+    <p class="muted" style="margin:8px 0 0">
+      状态 JSON 仅在设备接入/退出、诊断开关等<b>实际状态变化</b>时整份重写，
+      「写入次数」即接收进程真实整份落盘次数（空闲不增长）；空闲存活由文件 mtime 心跳判定，
+      运行时长按启动时间在页面实时推算。接收进程被强停后，最后一份完整状态会在 3 秒内标为过期且仍可查看。
+    </p>
   </section>
 
   <section class="card">
@@ -140,63 +159,131 @@ async function api(path, opts = {}) {
 }
 function pill(v) { return `<span class="pill ${v}">${v}</span>`; }
 
-async function refresh() {
+const REASON_TEXT = {
+  startup: "启动首份发布",
+  device_connect: "设备接入",
+  device_disconnect: "设备退出",
+  diag_open: "诊断文件打开",
+  diag_close: "诊断文件关闭",
+  busy_reject: "满额 busy 回报",
+  accept_failure: "accept 失败",
+  reserve_closed: "reserve 让位",
+  reserve_reopened: "reserve 补回",
+};
+function fmtClock(ms) { return ms ? new Date(ms).toLocaleTimeString() : "-"; }
+
+function renderStatus(st) {
+  const stale = !!st.stale;
+  const pill = $("st-live-pill");
+  const card = $("status-card");
+  const banner = $("st-stale-banner");
+
+  if (stale) {
+    pill.className = "pill stale";
+    pill.textContent = "● 状态已过期";
+    card.classList.add("stale-card");
+    banner.hidden = false;
+    banner.innerHTML =
+      `接收进程已强停或心跳中断（mtime 已 ${(st.heartbeat_age_ms / 1000).toFixed(1)}s 未更新）。` +
+      `下方仍是最后一份<b>完整状态</b>（整份写入 #${st.status_writes ?? "-"}，` +
+      `发布于 ${fmtClock(st.published_at_ms)}），可继续查看；沿用原卷重启、新进程发布首份状态后自动恢复在线。`;
+  } else {
+    pill.className = "pill live";
+    pill.innerHTML = '<span class="live-dot"></span>在线';
+    card.classList.remove("stale-card");
+    banner.hidden = true;
+  }
+
+  const pct = st.fd_limit ? Math.round(100 * st.open_fds / st.fd_limit) : 0;
+  $("fd-text").textContent = `fd ${st.open_fds}/${st.fd_limit}`;
+  const bar = $("fd-bar");
+  bar.style.width = pct + "%";
+  bar.className = pct >= 100 ? "full" : (pct >= 85 ? "warn" : "");
+  $("spare-text").textContent = `空位 ${st.spare_slots}（${pct}%）`;
+  $("st-pid").textContent = st.pid;
+  $("st-boot").textContent = st.boot_id ? String(st.boot_id).slice(0, 8) : "-";
+  $("st-limit").textContent = st.fd_limit;
+  $("st-devices").textContent = st.devices;
+  $("st-diag").textContent = st.diag_open;
+  $("st-reserve").textContent = st.reserve_held ? "持有" : "未持有（刚被用于腾位）";
+  $("st-accept-fail").textContent = st.accept_failures;
+  $("st-busy").textContent = st.busy_sent;
+  $("st-backoff").textContent = st.backoff_remaining_ms + " ms";
+  // 在线时运行时长由页面按 started_at_ms 实时推算（空闲不再触发状态重写）；
+  // 过期时冻结在最后一份快照的 uptime_s，避免显示“进程还在跑”。
+  let upS;
+  if (!stale && st.started_at_ms) {
+    upS = Math.max(0, Math.floor((Date.now() - st.started_at_ms) / 1000));
+  } else {
+    upS = st.uptime_s ?? 0;
+  }
+  $("st-uptime").textContent = upS + " s" + (stale ? "（最后快照）" : "");
+  $("st-writes").textContent = st.status_writes ?? "-";
+  $("st-write-reason").textContent = REASON_TEXT[st.last_write_reason] || st.last_write_reason || "-";
+  $("st-published").textContent = fmtClock(st.published_at_ms);
+  $("st-hb-age").textContent = st.heartbeat_age_ms == null ? "-"
+    : (st.heartbeat_age_ms / 1000).toFixed(2) + " s";
+}
+
+async function refreshStatus() {
+  let st = null;
   try {
-    const st = await api("/api/status");
-    if (!st || st.available === false) {
-      $("fd-text").textContent = "接收进程状态不可用（未启动？）"; return;
+    st = await api("/api/status");
+  } catch (e) { return; }  // 网络抖动下一拍继续
+  if (!st || st.available === false) {
+    const pill = $("st-live-pill");
+    pill.className = "pill unknown";
+    pill.textContent = "状态不可用";
+    const banner = $("st-stale-banner");
+    banner.hidden = false;
+    banner.textContent = "无法读取 shared/status.json：接收进程未启动，或新进程尚未发布首份完整状态。";
+    return;
+  }
+  renderStatus(st);
+}
+
+async function refreshTables() {
+  try {
+    const devs = await api("/api/devices");
+    const tb = $("dev-body");
+    if (!devs.devices.length) {
+      tb.innerHTML = '<tr><td colspan="7" class="muted">暂无连接</td></tr>';
+    } else {
+      tb.innerHTML = devs.devices.map(d => `
+        <tr>
+          <td>${d.device}</td>
+          <td>${d.last_error ? pill("error") : pill("ok")} ${d.from_probe ? "探针转入" : "样例"}</td>
+          <td>${d.readings} / ${d.acks}</td>
+          <td>${d.last_voltage ?? "-"}</td>
+          <td>${d.last_ack_ms ?? "-"} ms</td>
+          <td class="muted">${d.last_error ?? ""}</td>
+          <td><button onclick="closeDevice('${d.device}')">断开</button></td>
+        </tr>`).join("");
     }
-    const pct = st.fd_limit ? Math.round(100 * st.open_fds / st.fd_limit) : 0;
-    $("fd-text").textContent = `fd ${st.open_fds}/${st.fd_limit}`;
-    const bar = $("fd-bar");
-    bar.style.width = pct + "%";
-    bar.className = pct >= 100 ? "full" : (pct >= 85 ? "warn" : "");
-    $("spare-text").textContent = `空位 ${st.spare_slots}（${pct}%）`;
-    $("st-pid").textContent = st.pid;
-    $("st-limit").textContent = st.fd_limit;
-    $("st-devices").textContent = st.devices;
-    $("st-diag").textContent = st.diag_open;
-    $("st-reserve").textContent = st.reserve_held ? "持有" : "未持有（刚被用于腾位）";
-    $("st-accept-fail").textContent = st.accept_failures;
-    $("st-busy").textContent = st.busy_sent;
-    $("st-backoff").textContent = st.backoff_remaining_ms + " ms";
-    $("st-uptime").textContent = st.uptime_s + " s";
-  } catch (e) { /* 轮询容错，下一秒继续 */ }
 
-  const devs = await api("/api/devices");
-  const tb = $("dev-body");
-  if (!devs.devices.length) {
-    tb.innerHTML = '<tr><td colspan="7" class="muted">暂无连接</td></tr>';
-  } else {
-    tb.innerHTML = devs.devices.map(d => `
-      <tr>
-        <td>${d.device}</td>
-        <td>${d.last_error ? pill("error") : pill("ok")} ${d.from_probe ? "探针转入" : "样例"}</td>
-        <td>${d.readings} / ${d.acks}</td>
-        <td>${d.last_voltage ?? "-"}</td>
-        <td>${d.last_ack_ms ?? "-"} ms</td>
-        <td class="muted">${d.last_error ?? ""}</td>
-        <td><button onclick="closeDevice('${d.device}')">断开</button></td>
-      </tr>`).join("");
-  }
+    const probes = await api("/api/probes");
+    const pb = $("probe-body");
+    if (!probes.probes.length) {
+      pb.innerHTML = '<tr><td colspan="6" class="muted">暂无探针</td></tr>';
+    } else {
+      pb.innerHTML = probes.probes.map(p => `
+        <tr>
+          <td>${p.probe_id}</td>
+          <td>${p.mode}</td>
+          <td>${pill(p.result)}</td>
+          <td><b>${p.elapsed_ms} ms</b>（限时 ${p.timeout_s}s）</td>
+          <td><ol class="attempts">${p.attempts.map(a =>
+            `<li>#${a.attempt} ${a.result}${a.elapsed_ms ? " · 累计 " + a.elapsed_ms + "ms" : ""}${a.reason ? " · " + a.reason : ""}${a.error ? " · " + a.error : ""}</li>`
+          ).join("")}</ol></td>
+          <td class="muted">${new Date(p.ts).toLocaleTimeString()}</td>
+        </tr>`).join("");
+    }
+  } catch (e) { /* 表格轮询容错，下一拍继续 */ }
+}
 
-  const probes = await api("/api/probes");
-  const pb = $("probe-body");
-  if (!probes.probes.length) {
-    pb.innerHTML = '<tr><td colspan="6" class="muted">暂无探针</td></tr>';
-  } else {
-    pb.innerHTML = probes.probes.map(p => `
-      <tr>
-        <td>${p.probe_id}</td>
-        <td>${p.mode}</td>
-        <td>${pill(p.result)}</td>
-        <td><b>${p.elapsed_ms} ms</b>（限时 ${p.timeout_s}s）</td>
-        <td><ol class="attempts">${p.attempts.map(a =>
-          `<li>#${a.attempt} ${a.result}${a.elapsed_ms ? " · 累计 " + a.elapsed_ms + "ms" : ""}${a.reason ? " · " + a.reason : ""}${a.error ? " · " + a.error : ""}</li>`
-        ).join("")}</ol></td>
-        <td class="muted">${new Date(p.ts).toLocaleTimeString()}</td>
-      </tr>`).join("");
-  }
+async function refresh() {
+  await refreshStatus();
+  try { await refreshTables(); } catch (e) { /* 表格轮询容错 */ }
 }
 
 async function openDevices() {
@@ -220,9 +307,16 @@ async function closeDevice(id) {
 }
 async function diag(action) {
   const r = await api(`/api/diag/${action}`, {method: "POST"});
-  if (r.ok) { log(`诊断文件已${action === "open" ? "打开" : "关闭"}，当前句柄数 ${r.status.diag_open}`, action === "open" ? "warn" : "ok"); }
-  else { log("诊断操作失败: " + r.error, "err"); }
-  $("diag-msg").textContent = r.ok ? JSON.stringify(r.stats ?? r.status) : r.error;
+  if (r.ok) {
+    log(`诊断文件已${action === "open" ? "打开" : "关闭"}，当前句柄数 ${r.status.diag_open}，整份状态写入 #${r.status.status_writes}`,
+        action === "open" ? "warn" : "ok");
+    $("diag-msg").textContent =
+      `diag_open=${r.status.diag_open} · status_writes=#${r.status.status_writes} · ` +
+      `最近原因=${r.status.last_write_reason || "-"} · 过期=${r.status.stale ? "是" : "否"}`;
+  } else {
+    log("诊断操作失败: " + r.error, "err");
+    $("diag-msg").textContent = r.error;
+  }
   refresh();
 }
 async function startProbe() {
@@ -235,8 +329,12 @@ async function startProbe() {
   log(`探针已发起（${body.mode}，限时 ${body.timeout}s）`);
   refresh();
 }
-refresh();
-setInterval(refresh, 1000);
+refreshStatus();
+refreshTables();
+// 状态（在线/过期、写入次数、运行时长）500ms 快轮询，保证强停后 3s 内可见过期；
+// 设备/探针表格 1s 轮询即可。
+setInterval(refreshStatus, 500);
+setInterval(refreshTables, 1000);
 </script>
 </body>
 </html>

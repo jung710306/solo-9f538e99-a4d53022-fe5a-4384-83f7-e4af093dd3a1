@@ -11,7 +11,12 @@
   4) wait 新探针在满额期间跑（重试），随后关闭诊断文件腾出名额 ->
      原探针在超时前接通（记录原探针及必要的重试结果）；
   5) 核对 accept 失败计数 > 0 且进程没有忙循环（退避生效）；
-  6) 探针转入的新连接可继续上报；收尾清理。
+  6) 探针转入的新连接可继续上报；收尾清理；
+  7) 空闲写盘纪律：安静窗口内 status_writes 与文件字节不变（不周期重写整份 JSON），
+     而 status.json 的 mtime 心跳照常推进（网页据此判在线/过期）。
+
+更完整的「空闲写入 / 满额变化 1s 内发布 / 强停 3s 标过期 / 同卷重启就绪」
+生命周期验收见 tests/lifecycle_test.py（自带 receiver + 真实 Flask 网页）。
 """
 
 from __future__ import annotations
@@ -268,20 +273,22 @@ def main() -> int:
         # ---- 步骤 5：accept 计数有界、无忙循环、忙回报确实发出 -------------
         st = read_status()
         f0 = st["accept_failures"]
-        # 跨一个状态刷新周期采样：进程持续刷新即未卡死/忙循环
-        ts1 = st["ts"]
+        # 新写盘纪律下 status.ts 只在整份发布时变化；进程存活的节拍证据是
+        # status.json 的 mtime 心跳（主循环每 0.5s utime 刷新，不重写 JSON）。
+        mt1 = os.stat(STATUS).st_mtime_ns
         time.sleep(1.2)
         st = read_status()
-        ts2 = st["ts"]
+        mt2 = os.stat(STATUS).st_mtime_ns
         f1 = st["accept_failures"]
         # 门控设计下 accept_failures 应保持 0 或仅含罕见竞态（有界、不随时间爆炸）；
         # busy_sent > 0 证明排队连接确实收到了忙回报
-        if not record("5-accept 失败有界且无忙循环（状态持续刷新、busy 已发出、退避生效）",
-                      ts2 > ts1 and (f1 - f0) <= 2 and st["busy_sent"] > 0,
+        if not record("5-accept 失败有界且无忙循环（mtime 心跳推进、busy 已发出、退避生效）",
+                      mt2 > mt1 and (f1 - f0) <= 2 and st["busy_sent"] > 0,
                       {"accept_failures": st["accept_failures"],
                        "failures_delta_1_2s": f1 - f0,
                        "busy_sent": st["busy_sent"],
-                       "status_ts_advanced_ms": ts2 - ts1,
+                       "heartbeat_mtime_advanced_ns": mt2 - mt1,
+                       "status_writes": st.get("status_writes"),
                        "backoff_remaining_ms": st["backoff_remaining_ms"]}):
             failures += 1
 
@@ -301,6 +308,43 @@ def main() -> int:
                       probe_ok and old_ok and st["devices"] >= devices_at_full,
                       {"probe_ok": probe_ok, "old_ok": old_ok, "devices": st["devices"],
                        "spare_slots": st["spare_slots"]}):
+            failures += 1
+
+        # ---- 步骤 7：空闲写盘纪律 ----------------------------------------
+        # 关掉本测试持有的全部连接，让接收进程处理完断开事件（这些是允许的状态变化）
+        for s in sample_socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+        sample_socks.clear()
+        if ws is not None:
+            try:
+                ws.close()
+            except OSError:
+                pass
+            ws = None
+        # 等断开/ reserve 补回等收尾变化全部落盘
+        time.sleep(1.8)
+        st = read_status()
+        w0 = st.get("status_writes")
+        with open(STATUS, "rb") as f:
+            raw0 = f.read()
+        mt0 = os.stat(STATUS).st_mtime_ns
+        # 纯安静窗口：不发任何控制指令、不建连
+        time.sleep(2.5)
+        st = read_status()
+        w1 = st.get("status_writes")
+        with open(STATUS, "rb") as f:
+            raw1 = f.read()
+        mt1 = os.stat(STATUS).st_mtime_ns
+        idle_ok = w1 == w0 and raw0 == raw1 and mt1 > mt0 and w1 is not None
+        if not record("7-空闲期零整份重写（写入计数与文件字节不变，mtime 心跳推进）",
+                      idle_ok,
+                      {"writes_at_window_start": w0, "writes_at_window_end": w1,
+                       "raw_bytes_identical": raw0 == raw1,
+                       "mtime_advanced_ns": mt1 - mt0,
+                       "final_status_writes": w1}):
             failures += 1
 
     finally:
